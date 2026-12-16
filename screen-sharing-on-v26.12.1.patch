@@ -1,0 +1,187 @@
+diff --git a/features/callnative/impl/build.gradle.kts b/features/callnative/impl/build.gradle.kts
+index 6357ddac77..8026553095 100644
+--- a/features/callnative/impl/build.gradle.kts
++++ b/features/callnative/impl/build.gradle.kts
+@@ -13,6 +13,10 @@ plugins {
+ 
+ android {
+     namespace = "io.element.android.features.callnative.impl"
++
++    testOptions {
++        unitTests.isIncludeAndroidResources = true
++    }
+ }
+ 
+ setupDependencyInjection(generateNodeFactories = false)
+@@ -51,7 +55,9 @@ dependencies {
+     testCommonDependencies(libs)
+     testImplementation(libs.element.call.test)
+     testImplementation(projects.features.call.test)
++    testImplementation(projects.libraries.featureflag.test)
+     testImplementation(projects.libraries.matrix.test)
++    testImplementation(projects.libraries.preferences.test)
+     testImplementation(projects.services.appnavstate.test)
+     testImplementation(projects.services.analytics.test)
+ }
+diff --git a/features/callnative/impl/src/main/AndroidManifest.xml b/features/callnative/impl/src/main/AndroidManifest.xml
+new file mode 100644
+index 0000000000..260b072044
+--- /dev/null
++++ b/features/callnative/impl/src/main/AndroidManifest.xml
+@@ -0,0 +1,24 @@
++<!--
++  ~ Copyright (c) 2026 Element Creations Ltd.
++  ~
++  ~ SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Element-Commercial.
++  ~ Please see LICENSE files in the repository root for full details.
++  -->
++<manifest xmlns:android="http://schemas.android.com/apk/res/android"
++    xmlns:tools="http://schemas.android.com/tools">
++
++    <!--
++      The host's half of screen sharing, which goes with `isScreenSharingEnabled` in ElementCallControllers.
++      The call library declares neither entry, and without them the system refuses the first share.
++    -->
++    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
++
++    <application>
++        <!-- Merges with the library's own declaration, which brings the microphone and camera types. -->
++        <service
++            android:name="io.element.android.call.impl.services.ElementCallForegroundService"
++            android:foregroundServiceType="mediaProjection"
++            tools:node="merge" />
++    </application>
++
++</manifest>
+diff --git a/features/callnative/impl/src/main/kotlin/io/element/android/features/callnative/impl/ElementCallControllers.kt b/features/callnative/impl/src/main/kotlin/io/element/android/features/callnative/impl/ElementCallControllers.kt
+index 622fa7f10e..f00f7c0f59 100644
+--- a/features/callnative/impl/src/main/kotlin/io/element/android/features/callnative/impl/ElementCallControllers.kt
++++ b/features/callnative/impl/src/main/kotlin/io/element/android/features/callnative/impl/ElementCallControllers.kt
+@@ -8,6 +8,7 @@
+ package io.element.android.features.callnative.impl
+ 
+ import android.content.Context
++import androidx.annotation.VisibleForTesting
+ import dev.zacsweers.metro.AppScope
+ import dev.zacsweers.metro.ContributesBinding
+ import dev.zacsweers.metro.SingleIn
+@@ -153,8 +154,11 @@ class DefaultElementCallControllers(
+             .build(scope = client.sessionCoroutineScope)
+     }
+ 
+-    private suspend fun options() = ElementCallOptions(
++    @VisibleForTesting
++    internal suspend fun options() = ElementCallOptions(
+         logging = loggingConfiguration(),
++        // Goes with the mediaProjection entries in this module's manifest: the system refuses a share without them.
++        isScreenSharingEnabled = true,
+         // Shows the call's developer options (tile stats) in its Preferences sheet.
+         isDeveloperModeEnabled = appPreferencesStore.isDeveloperModeEnabledFlow().first(),
+         notification = ElementCallNotificationConfig(
+diff --git a/features/callnative/impl/src/test/kotlin/io/element/android/features/callnative/impl/ScreenSharingTest.kt b/features/callnative/impl/src/test/kotlin/io/element/android/features/callnative/impl/ScreenSharingTest.kt
+new file mode 100644
+index 0000000000..d0479ce4b6
+--- /dev/null
++++ b/features/callnative/impl/src/test/kotlin/io/element/android/features/callnative/impl/ScreenSharingTest.kt
+@@ -0,0 +1,87 @@
++/*
++ * Copyright (c) 2026 Element Creations Ltd.
++ *
++ * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Element-Commercial.
++ * Please see LICENSE files in the repository root for full details.
++ */
++
++package io.element.android.features.callnative.impl
++
++import android.Manifest
++import android.content.ComponentName
++import android.content.Context
++import android.content.pm.PackageManager
++import android.content.pm.ServiceInfo
++import androidx.test.platform.app.InstrumentationRegistry
++import com.google.common.truth.Truth.assertThat
++import io.element.android.call.impl.services.ElementCallForegroundService
++import io.element.android.features.call.test.FakeCurrentCallTracker
++import io.element.android.features.call.test.FakeRingingCallTracker
++import io.element.android.features.callnative.impl.analytics.ElementXCallAnalytics
++import io.element.android.libraries.featureflag.api.FeatureFlags
++import io.element.android.libraries.featureflag.test.FakeFeatureFlagService
++import io.element.android.libraries.matrix.test.FakeMatrixClientProvider
++import io.element.android.libraries.preferences.test.InMemoryAppPreferencesStore
++import io.element.android.services.analytics.test.FakeAnalyticsService
++import io.element.android.services.appnavstate.test.FakeAppForegroundStateService
++import io.element.android.tests.testutils.robolectric.RobolectricTest
++import kotlinx.coroutines.test.TestScope
++import kotlinx.coroutines.test.runTest
++import org.junit.Test
++
++/**
++ * Screen sharing needs the option and the manifest entries together: with the option alone the share
++ * button appears, and the first share is refused by the system.
++ */
++class ScreenSharingTest : RobolectricTest() {
++    private val context: Context = InstrumentationRegistry.getInstrumentation().targetContext
++
++    @Test
++    fun `calls are built with screen sharing turned on`() = runTest {
++        assertThat(createControllers().options().isScreenSharingEnabled).isTrue()
++    }
++
++    @Test
++    fun `the call service declares the screen capture type next to the library's own`() {
++        val service = context.packageManager.getServiceInfo(
++            ComponentName(context, ElementCallForegroundService::class.java),
++            0,
++        )
++
++        assertThat(service.foregroundServiceType).isEqualTo(
++            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
++                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
++                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
++        )
++        assertThat(service.exported).isFalse()
++    }
++
++    @Test
++    fun `the app requests the permission a screen capture service needs`() {
++        val packageInfo = context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_PERMISSIONS)
++
++        assertThat(packageInfo.requestedPermissions.orEmpty().toList())
++            .contains(Manifest.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION)
++    }
++
++    @Test
++    fun `native calls are on by default, as the WebView call cannot share the screen`() = runTest {
++        assertThat(FakeFeatureFlagService().isFeatureEnabled(FeatureFlags.NativeCall)).isTrue()
++    }
++
++    private fun TestScope.createControllers() = DefaultElementCallControllers(
++        context = context,
++        matrixClientProvider = FakeMatrixClientProvider(),
++        backendFactory = { error("The options are read without building a call stack") },
++        currentCallTracker = FakeCurrentCallTracker(),
++        ringingCallTracker = FakeRingingCallTracker(),
++        appForegroundStateService = FakeAppForegroundStateService(),
++        appPreferencesStore = InMemoryAppPreferencesStore(),
++        featureFlagService = FakeFeatureFlagService(),
++        analytics = ElementXCallAnalytics(
++            appCoroutineScope = backgroundScope,
++            analyticsService = FakeAnalyticsService(),
++            clientFactories = emptySet(),
++        ),
++    )
++}
+diff --git a/libraries/featureflag/api/src/main/kotlin/io/element/android/libraries/featureflag/api/FeatureFlags.kt b/libraries/featureflag/api/src/main/kotlin/io/element/android/libraries/featureflag/api/FeatureFlags.kt
+index 516ff0b555..4380ce4a02 100644
+--- a/libraries/featureflag/api/src/main/kotlin/io/element/android/libraries/featureflag/api/FeatureFlags.kt
++++ b/libraries/featureflag/api/src/main/kotlin/io/element/android/libraries/featureflag/api/FeatureFlags.kt
+@@ -69,7 +69,8 @@ enum class FeatureFlags(
+         key = "feature.native_call",
+         title = "Native calls (experimental)",
+         description = "Place calls with the native MatrixRTC stack instead of the Element Call WebView.",
+-        defaultValue = { false },
++        // On by default because only the native stack can share the screen.
++        defaultValue = { true },
+         isFinished = false,
+         isInLabs = true,
+     ),
